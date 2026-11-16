@@ -17,6 +17,8 @@ DEFAULTS = {
     "baseline_s": 2.0, 
     "target_duty": 0.25, # target duty cycle
     "hyst_frac": 0.30, # hysteresis fraction must be [0,1) 
+    "pd_min_intensity": 0.20,
+    "pd_saturation_percentile": 95.0,
 }
 # TACTORS = ("AP_Positive", "AP_Negative", "ML_Positive", "ML_Negative")
 # Physical tactor positions
@@ -70,6 +72,65 @@ def hysteresis(u, pos_on, neg_on, n0, hyst_frac):
 
     return state
 
+def saturation_limits(signal, pos_on, neg_on, percentile):
+    """PD magnitudes that map to maximum vibration intensity."""
+    positive = signal[signal > 0]
+    negative = -signal[signal < 0]
+
+    return (
+        max(float(np.percentile(positive, percentile)), pos_on * 1.01),
+        max(float(np.percentile(negative, percentile)), abs(neg_on) * 1.01),
+    )
+
+"""
+Hysteresis state gates the cue and PD magnitude above the ON threshold maps exponentially to 0-1 intensity.
+"""
+def pd_intensity(u, state, pos_on, neg_on, pos_saturation, neg_saturation, minimum_intensity):
+    intensity = np.zeros(len(u), dtype=float)
+
+    positive = state == 1
+    negative = state == -1
+
+    positive_error = np.clip(
+        (u[positive] - pos_on) / (pos_saturation - pos_on),
+        0,
+        1,
+    )
+    negative_error = np.clip(
+        ((-u[negative]) - abs(neg_on)) /
+        (neg_saturation - abs(neg_on)),
+        0,
+        1,
+    )
+
+    # 0 normalized error -> minimum detectable intensity
+    # 1 normalized error -> maximum intensity (1.0)
+    intensity[positive] = minimum_intensity * (
+        1.0 / minimum_intensity
+    ) ** positive_error
+
+    intensity[negative] = minimum_intensity * (
+        1.0 / minimum_intensity
+    ) ** negative_error
+
+    return intensity
+
+def map_directional_channels(ap_command, ml_command):
+    """Map signed AP/ML commands to four corner-tactor intensities."""
+    tactors = np.zeros((len(ap_command), 4), dtype=float)
+
+    ap_positive = np.clip(ap_command, 0, None)
+    ap_negative = np.clip(-ap_command, 0, None)
+    ml_positive = np.clip(ml_command, 0, None)
+    ml_negative = np.clip(-ml_command, 0, None)
+
+    tactors[:, 0] = np.maximum(ap_positive, ml_negative)  # Front_Left
+    tactors[:, 1] = np.maximum(ap_positive, ml_positive)  # Front_Right
+    tactors[:, 2] = np.maximum(ap_negative, ml_negative)  # Back_Left
+    tactors[:, 3] = np.maximum(ap_negative, ml_positive)  # Back_Right
+
+    return tactors
+
 def get_pd_controls(path, cfg):
     time_s, ap_raw, ml_raw, fs, _ = load_angles(path)
     n0 = int(round(cfg["baseline_s"] * fs))
@@ -113,11 +174,29 @@ def calibrate_thresholds(npose_path, flexext_path, latbend_path, cfg):
     ml_pos = max(np.percentile(ml_lat[ml_lat > 0], q), ml_noise_floor)
     ml_neg = -max(np.percentile(-ml_lat[ml_lat < 0], q), ml_noise_floor)
 
+    ap_pos_sat, ap_neg_sat = saturation_limits(
+        ap_flex,
+        ap_pos,
+        ap_neg,
+        cfg["pd_saturation_percentile"],
+    )
+
+    ml_pos_sat, ml_neg_sat = saturation_limits(
+        ml_lat,
+        ml_pos,
+        ml_neg,
+        cfg["pd_saturation_percentile"],
+    )
+
     return {
         "ap_pos_threshold": ap_pos,
         "ap_neg_threshold": ap_neg,
         "ml_pos_threshold": ml_pos,
         "ml_neg_threshold": ml_neg,
+        "ap_pos_saturation": ap_pos_sat,
+        "ap_neg_saturation": ap_neg_sat,
+        "ml_pos_saturation": ml_pos_sat,
+        "ml_neg_saturation": ml_neg_sat,
     }
 
 def simulate(time_s, ap_raw, ml_raw, fs, cfg, thresholds):
@@ -164,7 +243,7 @@ def simulate(time_s, ap_raw, ml_raw, fs, cfg, thresholds):
     ml_pos_threshold = thresholds["ml_pos_threshold"]
     ml_neg_threshold = thresholds["ml_neg_threshold"]
 
-    # Output arrays
+    # PD signal crosses the threshold -> signed hysteresis state.
     ap_state = hysteresis(
         ap_u,
         ap_pos_threshold,
@@ -181,30 +260,41 @@ def simulate(time_s, ap_raw, ml_raw, fs, cfg, thresholds):
         cfg["hyst_frac"],
     )
 
+    # Convert active PD magnitude above threshold to intensity from 0 to 1
+    ap_magnitude = pd_intensity(
+        ap_u,
+        ap_state,
+        ap_pos_threshold,
+        ap_neg_threshold,
+        thresholds["ap_pos_saturation"],
+        thresholds["ap_neg_saturation"],
+        cfg["pd_min_intensity"],
+    )
 
-    # Keep baseline output off
+    ml_magnitude = pd_intensity(
+        ml_u,
+        ml_state,
+        ml_pos_threshold,
+        ml_neg_threshold,
+        thresholds["ml_pos_saturation"],
+        thresholds["ml_neg_saturation"],
+        cfg["pd_min_intensity"],
+    )
+
+    """
+    Restore the direction sign since pd_intensity() outputs only a positive magnitude then map_directional_channels function reads the sign to decide which physical tactors receive that intensity
+    """
+    ap_command = np.sign(ap_state)* ap_magnitude
+    ml_command = np.sign(ml_state)* ml_magnitude
+
+    # No cue during baseline
+    ap_command[:n0] = 0
+    ml_command[:n0] = 0
     ap_state[:n0] = 0
     ml_state[:n0] = 0
 
-    """
-    Four independent directional output channels:
-        positive AP -> front tactor pairs assigned as tactor[0]
-        negative AP -> back tactor pairs assigned as tactor[1]
-        positive ML -> right tactor pairs assigned as tactor[2]
-        negative ML -> left tactor pairs assigned as tactor[3]
-    """
-    tactors = np.zeros((len(time_s), 4), dtype=int)
-    # tactors[ap_state == 1, 0] = 1   # positive AP / front
-    # tactors[ap_state == -1, 1] = 1  # negative AP / back 
-    # tactors[ml_state == 1, 2] = 1   # positive ML / right
-    # tactors[ml_state == -1, 3] = 1  # negative ML / left
-
-    tactors[ap_state == 1, 0:2] = 1    # +AP: Front_Left + Front_Right
-    tactors[ap_state == -1, 2:4] = 1   # -AP: Back_Left + Back_Right
-    tactors[ml_state == 1, 1] = 1    # +ML: Front_Right
-    tactors[ml_state == 1, 3] = 1    # +ML: Back_Right
-    tactors[ml_state == -1, 0] = 1   # -ML: Front_Left
-    tactors[ml_state == -1, 2] = 1   # -ML: Back_Left
+    # Tactor activation logic moved to map_directional_channels function
+    tactors = map_directional_channels(ap_command, ml_command)
 
     return {
         "baseline_count": n0, 
@@ -264,10 +354,36 @@ def save_results(time_s, ap_raw, ml_raw, result, cfg, output_dir, label, input_m
     for axis, channel, tactor, color in zip(
         axes[2:], result["tactors"].T, TACTORS, colors
     ):
-        axis.step(time_s, channel, where="post", color=color, linewidth=1.3)
-        axis.set(yticks=[0, 1], ylim=(-0.12, 1.12),
-                ylabel=tactor.replace("_", "\n"))
+        # Graded PD intensity: 0 to 1 PWM-ready command
+        axis.step(
+            time_s,
+            channel,
+            where="post",
+            color=color,
+            linewidth=1.5,
+            label="PD intensity",
+        )
+
+        # Binary equivalent: 1 whenever that tactor has any cue
+        binary_gate = (channel > 0).astype(float)
+        axis.step(
+            time_s,
+            binary_gate,
+            where="post",
+            color=color,
+            linestyle="--",
+            linewidth=1.0,
+            alpha=0.45,
+            label="Binary gate",
+        )
+
+        axis.set(
+            yticks=[0, 1],
+            ylim=(-0.12, 1.12),
+            ylabel=tactor.replace("_", "\n"),
+        )
         axis.grid(axis="x", alpha=0.25)
+        axis.legend(loc="upper right", fontsize=7, frameon=False)
     axes[-1].set(xlabel="Time (s)")
     fig.suptitle(f"Four-direction vibrotactile feedback | +AP = front, −AP = back | +ML = right, −ML = left")
     fig.savefig(f"{stem}.png", dpi=220, facecolor="white")
@@ -294,8 +410,10 @@ def save_results(time_s, ap_raw, ml_raw, result, cfg, output_dir, label, input_m
         "ap_neg_threshold": float(result["ap_neg_threshold"]),
         "ml_pos_threshold": float(result["ml_pos_threshold"]),
         "ml_neg_threshold": float(result["ml_neg_threshold"]),
-        "post_baseline_duty_pct": {name: float(100 * active[:, i].mean())
-                                    for i, name in enumerate(TACTORS)},
+        "post_baseline_duty_pct": {
+            name: float(100 * (active[:, i] > 0).mean())
+            for i, name in enumerate(TACTORS)
+        },
         "total_active_cue_pct": float(100 * np.any(active, axis=1).mean()),
     }
     with open(f"{stem}_summary.json", "w", encoding="utf-8") as file:
