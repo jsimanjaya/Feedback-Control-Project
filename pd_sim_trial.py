@@ -19,6 +19,9 @@ DEFAULTS = {
     "hyst_frac": 0.30, # hysteresis fraction must be [0,1) 
     "pd_min_intensity": 0.20,
     "pd_saturation_percentile": 95.0,
+    # Seconds of post-baseline data used to derive calibration statistics.
+    # 0 retains the legacy behaviour of using the entire calibration trial.
+    "calibration_window_s": 0.0,
 }
 # TACTORS = ("AP_Positive", "AP_Negative", "ML_Positive", "ML_Negative")
 # Physical tactor positions
@@ -76,15 +79,18 @@ def saturation_limits(signal, pos_on, neg_on, percentile):
     """PD magnitudes that map to maximum vibration intensity."""
     positive = signal[signal > 0]
     negative = -signal[signal < 0]
+    if len(positive) == 0 or len(negative) == 0:
+        raise ValueError(
+            "Calibration buffer must contain both positive and negative PD values. "
+            "Use a longer window or include movements in both directions."
+        )
 
     return (
         max(float(np.percentile(positive, percentile)), pos_on * 1.01),
         max(float(np.percentile(negative, percentile)), abs(neg_on) * 1.01),
     )
 
-"""
-Hysteresis state gates the cue and PD magnitude above the ON threshold maps exponentially to 0-1 intensity.
-"""
+"""Map an active PD error linearly from minimum to maximum intensity."""
 def pd_intensity(u, state, pos_on, neg_on, pos_saturation, neg_saturation, minimum_intensity):
     intensity = np.zeros(len(u), dtype=float)
 
@@ -103,15 +109,15 @@ def pd_intensity(u, state, pos_on, neg_on, pos_saturation, neg_saturation, minim
         1,
     )
 
-    # 0 normalized error -> minimum detectable intensity
-    # 1 normalized error -> maximum intensity (1.0)
-    intensity[positive] = minimum_intensity * (
-        1.0 / minimum_intensity
-    ) ** positive_error
+    # Linear mapping: 0 normalized error -> minimum intensity;
+    # 1 normalized error -> maximum intensity (1.0).
+    intensity[positive] = minimum_intensity + (
+        1.0 - minimum_intensity
+    ) * positive_error
 
-    intensity[negative] = minimum_intensity * (
-        1.0 / minimum_intensity
-    ) ** negative_error
+    intensity[negative] = minimum_intensity + (
+        1.0 - minimum_intensity
+    ) * negative_error
 
     return intensity
 
@@ -155,24 +161,73 @@ def get_pd_controls(path, cfg):
     return ap_u[n0:], ml_u[n0:]
 
 
+def calibration_buffer(signal, fs, window_s, label):
+    """Return a bounded, post-baseline calibration buffer.
+
+    In a real session this represents the samples accumulated during the
+    calibration period.  A zero-second setting preserves full-trial offline
+    calibration for comparison with bounded-window settings.
+    """
+    if window_s <= 0:
+        return signal
+
+    sample_count = int(round(window_s * fs))
+    if sample_count < 2:
+        raise ValueError("calibration-window-s must contain at least two samples.")
+    if len(signal) < sample_count:
+        raise ValueError(
+            f"{label} has only {len(signal) / fs:.2f} s after baseline; "
+            f"cannot use a {window_s:.2f} s calibration window."
+        )
+    return signal[:sample_count]
+
+
+def signed_thresholds(signal, percentile, noise_floor, label):
+    """Derive directional thresholds and fail clearly if a buffer is incomplete."""
+    positive = signal[signal > 0]
+    negative = -signal[signal < 0]
+    if len(positive) == 0 or len(negative) == 0:
+        raise ValueError(
+            f"{label} must include movements in both directions within the "
+            "calibration window. Increase the window or change the protocol."
+        )
+    return (
+        max(np.percentile(positive, percentile), noise_floor),
+        -max(np.percentile(negative, percentile), noise_floor),
+    )
+
+
 def calibrate_thresholds(npose_path, flexext_path, latbend_path, cfg):
-    q = 100 * (1 - cfg["target_duty"])
+    ap_target_duty = cfg.get("ap_target_duty", cfg["target_duty"])
+    ml_target_duty = cfg.get("ml_target_duty", cfg["target_duty"])
+    q_ap = 100 * (1 - ap_target_duty)
+    q_ml = 100 * (1 - ml_target_duty)
     noise_q = 99
+    window_s = cfg.get("calibration_window_s", 0.0)
 
     # Neutral posture: axis-specific noise floor
     ap_noise, ml_noise = get_pd_controls(npose_path, cfg)
+    _, _, _, npose_fs, _ = load_angles(npose_path)
+    ap_noise = calibration_buffer(ap_noise, npose_fs, window_s, "N-pose calibration")
+    ml_noise = calibration_buffer(ml_noise, npose_fs, window_s, "N-pose calibration")
     ap_noise_floor = np.percentile(np.abs(ap_noise), noise_q)
     ml_noise_floor = np.percentile(np.abs(ml_noise), noise_q)
 
     # Flexion/extension trial: AP thresholds
     ap_flex, _ = get_pd_controls(flexext_path, cfg)
-    ap_pos = max(np.percentile(ap_flex[ap_flex > 0], q), ap_noise_floor)
-    ap_neg = -max(np.percentile(-ap_flex[ap_flex < 0], q), ap_noise_floor)
+    _, _, _, flex_fs, _ = load_angles(flexext_path)
+    ap_flex = calibration_buffer(ap_flex, flex_fs, window_s, "Flexion/extension calibration")
+    ap_pos, ap_neg = signed_thresholds(
+        ap_flex, q_ap, ap_noise_floor, "Flexion/extension calibration"
+    )
 
     # Lateral-bending trial: ML thresholds
     _, ml_lat = get_pd_controls(latbend_path, cfg)
-    ml_pos = max(np.percentile(ml_lat[ml_lat > 0], q), ml_noise_floor)
-    ml_neg = -max(np.percentile(-ml_lat[ml_lat < 0], q), ml_noise_floor)
+    _, _, _, lat_fs, _ = load_angles(latbend_path)
+    ml_lat = calibration_buffer(ml_lat, lat_fs, window_s, "Lateral-bending calibration")
+    ml_pos, ml_neg = signed_thresholds(
+        ml_lat, q_ml, ml_noise_floor, "Lateral-bending calibration"
+    )
 
     ap_pos_sat, ap_neg_sat = saturation_limits(
         ap_flex,
@@ -197,6 +252,7 @@ def calibrate_thresholds(npose_path, flexext_path, latbend_path, cfg):
         "ap_neg_saturation": ap_neg_sat,
         "ml_pos_saturation": ml_pos_sat,
         "ml_neg_saturation": ml_neg_sat,
+        "calibration_window_s": window_s,
     }
 
 def simulate(time_s, ap_raw, ml_raw, fs, cfg, thresholds):
@@ -429,6 +485,12 @@ def main():
     parser.add_argument("--kd", type=float, default=DEFAULTS["kd"])
     parser.add_argument("--lp-cut-hz", type=float, default=DEFAULTS["lp_cut_hz"])
     parser.add_argument("--target-duty", type=float, default=DEFAULTS["target_duty"])
+    parser.add_argument(
+        "--calibration-window-s",
+        type=float,
+        default=DEFAULTS["calibration_window_s"],
+        help="Post-baseline seconds retained from each calibration trial (0 = full trial).",
+    )
     parser.add_argument("--hyst-frac", type=float, default=DEFAULTS["hyst_frac"])
     parser.add_argument("--calibration-npose", type=Path, required=True)
     parser.add_argument("--calibration-flexext", type=Path, required=True)
@@ -439,9 +501,12 @@ def main():
         raise ValueError("hyst-frac must be in [0, 1).")
     if not 0 < args.target_duty <= 1:
         raise ValueError("target-duty must be in (0, 1].")
+    if args.calibration_window_s < 0:
+        raise ValueError("calibration-window-s must be non-negative.")
     time_s, ap_raw, ml_raw, fs, input_mapping = load_angles(args.input)
     cfg = {**DEFAULTS, "kp": args.kp, "kd": args.kd, "lp_cut_hz": args.lp_cut_hz,
            "target_duty": args.target_duty,
+           "calibration_window_s": args.calibration_window_s,
            "hyst_frac": args.hyst_frac
         }
 
